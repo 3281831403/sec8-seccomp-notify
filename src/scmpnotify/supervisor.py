@@ -1,4 +1,15 @@
-"""seccomp user notification supervisor: filters, verdict cache and resume stages."""
+"""seccomp user notification supervisor: filters, verdict cache and resume stages.
+
+Implements protocol PN-7 (see README.md):
+
+* Clause 1/2/3: strict validation of the filter manifest and call records.
+* Clause 4/5: fixed decision order with a TTL verdict cache.
+* Clause 6: response identity over pid, syscall, args and verdict.
+* Clause 7: notification budget enforcement at the filtering stage.
+* Clause 8/9: one-step stage machine with out-of-order auditing and
+  checkpoint-based rollback.
+* Clause 10: order-independent canonical fingerprint.
+"""
 
 from __future__ import annotations
 
@@ -8,6 +19,7 @@ import json
 import string
 
 STAGES = ("received", "parsed", "filtered", "notified", "resumed")
+STAGE_INDEX = {stage: index for index, stage in enumerate(STAGES)}
 API_VERSION = "scmp-notify/1"
 ARCHES = ("x86_64", "aarch64")
 DEFAULT_ACTIONS = ("allow", "errno")
@@ -15,14 +27,16 @@ NOTIFY_ACTIONS = ("allow", "deny")
 MAX_SYSCALLS = 32
 MAX_CALLS = 64
 MAX_ARGS = 8
+MAX_ARG_LEN = 64
+MAX_NAME_LEN = 32
 MAX_TTL = 300
 MAX_NOTIFICATIONS = 1024
 _SYSCALL_CHARS = frozenset(string.ascii_lowercase + string.digits + "_")
-_ARG_CHARS = frozenset(string.ascii_letters + string.digits + "-_/@.:=")
 
 
 def _syscall_ok(name):
-    if not isinstance(name, str) or not 1 <= len(name) <= 32:
+    """Name rule (clauses 1-3): ^[a-z][a-z0-9_]{0,31}$."""
+    if not isinstance(name, str) or not 1 <= len(name) <= MAX_NAME_LEN:
         return False
     if name[0] not in string.ascii_lowercase:
         return False
@@ -30,27 +44,32 @@ def _syscall_ok(name):
 
 
 def _args_ok(args):
+    """Clause 3: at most eight arguments, each a string of 1..64 characters.
+
+    The protocol constrains only count and length; the character set is not
+    restricted.
+    """
     if not isinstance(args, (list, tuple)) or len(args) > MAX_ARGS:
         return False
     for arg in args:
-        if not isinstance(arg, str) or not 1 <= len(arg) <= 64:
-            return False
-        if any(ch not in _ARG_CHARS for ch in arg):
+        if not isinstance(arg, str) or not 1 <= len(arg) <= MAX_ARG_LEN:
             return False
     return True
 
 
 def parse_filter(raw):
-    """Parse one notification filter description."""
+    """Parse one notification filter description (clauses 1 and 2)."""
     if not isinstance(raw, dict):
         return None
-    if not str(raw.get("apiVersion", "")).startswith("scmp-notify"):
+    # Clause 1: the manifest version must equal the agreed value as a whole
+    # string -- a prefix such as "scmp-notify/1x" is not accepted.
+    if raw.get("apiVersion") != API_VERSION:
         return None
     name = raw.get("filter")
     if not _syscall_ok(name):
         return None
     arch = raw.get("arch")
-    if not isinstance(arch, str) or not arch:
+    if arch not in ARCHES:
         return None
     default_action = raw.get("defaultAction")
     if default_action not in DEFAULT_ACTIONS:
@@ -74,6 +93,9 @@ def parse_filter(raw):
         syscall = entry.get("syscall")
         if not _syscall_ok(syscall):
             return None
+        # Clause 2: monitored syscalls must not repeat.
+        if syscall in seen:
+            return None
         seen.add(syscall)
         action = entry.get("action")
         if action not in NOTIFY_ACTIONS:
@@ -94,6 +116,7 @@ def parse_filter(raw):
 
 
 def _call_ok(call):
+    """Validate one call record (clause 3)."""
     if not isinstance(call, dict):
         return False
     pid = call.get("pid")
@@ -105,12 +128,17 @@ def _call_ok(call):
 
 
 def _cache_key(call):
+    """Clause 5: cache key is determined by pid, syscall name and args."""
     args = call.get("args") or []
     return f"{call.get('pid')}:{call.get('syscall')}:" + ",".join(args)
 
 
 def cache_put(state, key, verdict, ttl, now):
-    """Store one verdict when the time to live is positive."""
+    """Store one verdict when the time to live is positive (clause 5).
+
+    Returns a new state mapping; the input state is never mutated.  A TTL of
+    zero means "do not write" and leaves the entry set unchanged.
+    """
     if not isinstance(state, dict) or not isinstance(key, str) or not key:
         return None
     if verdict not in NOTIFY_ACTIONS:
@@ -122,13 +150,19 @@ def cache_put(state, key, verdict, ttl, now):
     entries = state.get("entries")
     if not isinstance(entries, dict):
         return None
+    if ttl == 0:
+        return {"entries": dict(entries)}
     updated = dict(entries)
     updated[key] = {"verdict": verdict, "expires": now + ttl}
     return {"entries": updated}
 
 
 def cache_get(state, key, now):
-    """Read one unexpired verdict."""
+    """Read one unexpired verdict (clause 5).
+
+    Expiry is ``now >= expires``: once the TTL has elapsed (including the
+    exact expiry instant) the entry is considered expired and never hits.
+    """
     if not isinstance(state, dict) or not isinstance(key, str):
         return None
     entries = state.get("entries")
@@ -143,13 +177,24 @@ def cache_get(state, key, now):
     verdict = entry.get("verdict")
     if verdict not in NOTIFY_ACTIONS or not isinstance(expires, int):
         return None
-    if now > expires:
+    if now >= expires:
         return None
     return verdict
 
 
 def evaluate_syscall(filter, call, state=None, now=0):
-    """Decide whether one syscall is monitored, cached or default handled."""
+    """Decide one syscall using the fixed order of clause 4.
+
+    Returns an outcome dict with ``verdict``/``source``:
+
+    * ``{"verdict": <defaultAction>, "source": "default"}`` for syscalls that
+      are not monitored;
+    * ``{"verdict": "allow"|"deny", "source": "cache"}`` for a monitored,
+      cache-enabled call with a fresh cache hit (handled by the cached
+      conclusion);
+    * ``{"verdict": "notify", "source": "filter"}`` for a monitored call that
+      needs a notification (cache disabled, or cache miss/expired).
+    """
     invalid = {"verdict": "errno", "source": "invalid"}
     if not isinstance(filter, dict) or not _call_ok(call):
         return invalid
@@ -158,13 +203,18 @@ def evaluate_syscall(filter, call, state=None, now=0):
     if entry is None:
         return {"verdict": filter.get("defaultAction"), "source": "default"}
     if entry.get("cache"):
-        cached = cache_get(state or {"entries": {}}, _cache_key(call), now)
-        _ = cached
+        cached = cache_get(state, _cache_key(call), now)
+        if cached is not None:
+            return {"verdict": cached, "source": "cache"}
     return {"verdict": "notify", "source": "filter"}
 
 
 def notify_response(filter, call, verdict):
-    """Build the supervisor response for one notification."""
+    """Build the supervisor response for one notification (clause 6).
+
+    The response identifier is derived from pid, syscall name, arguments and
+    conclusion together.  Allow carries errno 0, deny carries errno 1.
+    """
     if not isinstance(filter, dict) or not _call_ok(call):
         return None
     if verdict not in NOTIFY_ACTIONS:
@@ -173,6 +223,7 @@ def notify_response(filter, call, verdict):
         [
             str(call["pid"]),
             call["syscall"],
+            ",".join(call["args"]),
             verdict,
         ]
     )
@@ -210,12 +261,17 @@ def _checkpoint(ctx):
 
 
 def advance(ctx, stage, payload=None):
-    """Move exactly one stage forward."""
-    if not isinstance(ctx, dict) or stage not in STAGES:
+    """Move exactly one stage forward (clause 8).
+
+    Only the immediate next stage is accepted.  Replaying the current stage
+    or jumping ahead is recorded as ``out-of-order:<stage>`` in the audit
+    trail and the context is left unchanged.
+    """
+    if not isinstance(ctx, dict) or stage not in STAGE_INDEX:
         return False
-    current = STAGES.index(ctx["stage"]) if ctx.get("stage") in STAGES else -1
-    if STAGES.index(stage) <= current:
-        ctx["audit"].append("out-of-order:" + str(stage))
+    current = STAGE_INDEX.get(ctx.get("stage"), -1)
+    if STAGE_INDEX[stage] != current + 1:
+        ctx.setdefault("audit", []).append("out-of-order:" + str(stage))
         return False
     if not isinstance(payload, dict):
         return False
@@ -226,24 +282,42 @@ def advance(ctx, stage, payload=None):
     elif stage in ("notified", "resumed"):
         ctx["responses"] = copy.deepcopy(payload.get("responses"))
     ctx["stage"] = stage
-    ctx["audit"].append("stage:" + stage)
+    ctx.setdefault("audit", []).append("stage:" + stage)
     _checkpoint(ctx)
     return True
 
 
 def rollback(ctx, reason="rollback"):
-    """Restore the most recent stage checkpoint."""
+    """Restore the checkpoint of the most recent successful stage (clause 9).
+
+    The checkpoint is taken after every successful stage transition, so a
+    late rollback at/after the resumed stage restores the already produced
+    responses instead of overwriting them.
+    """
     if not isinstance(ctx, dict):
         return None
-    ctx["stage"] = "received"
-    ctx["filter"] = None
-    ctx["cache"] = None
-    ctx["responses"] = None
-    ctx["audit"].append("rollback:" + str(reason))
+    checkpoint = ctx.get("checkpoint")
+    if isinstance(checkpoint, dict):
+        ctx["stage"] = checkpoint.get("stage", "received")
+        ctx["filter"] = copy.deepcopy(checkpoint.get("filter"))
+        ctx["cache"] = copy.deepcopy(checkpoint.get("cache"))
+        ctx["responses"] = copy.deepcopy(checkpoint.get("responses"))
+    else:
+        ctx["stage"] = "received"
+        ctx["filter"] = None
+        ctx["cache"] = None
+        ctx["responses"] = None
+    ctx.setdefault("audit", []).append("rollback:" + str(reason))
     return ctx
 
 
 def _fingerprint(filter, calls, responses):
+    """Clause 10: canonical fingerprint over the contract fields only.
+
+    Monitored items are sorted by syscall name, call records are sorted and
+    response identifiers are sorted; call/notification order never affects
+    the digest.
+    """
     payload = {
         "apiVersion": filter.get("apiVersion"),
         "filter": filter.get("filter"),
@@ -277,7 +351,13 @@ def _fingerprint(filter, calls, responses):
 
 
 def run_supervisor(raw, calls):
-    """Drive one supervision pass over a batch of syscalls."""
+    """Drive one supervision pass over a batch of syscalls.
+
+    The pipeline walks received -> parsed -> filtered -> notified -> resumed.
+    A budget exhaustion blocks inside the filtering stage and returns at
+    ``filtered``; every other validation failure returns at the stage reached
+    before the failing step.
+    """
     ctx = new_context()
 
     def result(reason=None, fingerprint=None):
@@ -310,13 +390,20 @@ def run_supervisor(raw, calls):
         if not _call_ok(call):
             ctx["audit"].append("filter-failed")
             return result("invalid-calls")
+        # Logical clock for the deterministic batch is the call position;
+        # cache expiry is evaluated against it (clause 5 boundary).
         outcome = evaluate_syscall(filter_spec, call, state, index)
         if outcome["source"] == "invalid":
             ctx["audit"].append("filter-failed")
             return result("invalid-calls")
         if outcome["verdict"] != "notify":
+            # Unmonitored calls use the default action; fresh cache hits use
+            # the cached conclusion.  Neither produces a notification and
+            # neither consumes notification budget (clauses 4 and 7).
             continue
-        if len(responses) > filter_spec["max_notifications"]:
+        if len(responses) >= filter_spec["max_notifications"]:
+            # Budget already reached: block the next notification and stop at
+            # the filtering stage.  The triggering call produces no response.
             ctx["responses"] = copy.deepcopy(responses)
             advance(ctx, "filtered", {"cache": state})
             ctx["audit"].append("budget-exceeded")
